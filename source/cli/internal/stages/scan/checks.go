@@ -26,6 +26,9 @@ type RunChecksIn struct {
 	// which decides each claim's anchor. Empty for a scan with no diff base.
 	Changed     map[string][]int
 	Environment Environment
+	// DependenciesOnly runs each language's advisory check and none of the
+	// checks that read the component's own code.
+	DependenciesOnly bool
 	// Diagnostics is where the declared-environment warning is written, at
 	// the moment it arises — before that component's checks stream their own
 	// output, never returned for a caller to print later.
@@ -53,18 +56,26 @@ type RunChecksOut struct {
 	Checks []Checked
 }
 
-// RunChecks runs each Scan entry's language checks, in plan order, under the
-// environment and toolchain key the plan resolved for it.
+// RunChecks runs each Scan entry's language checks under the environment and
+// toolchain key the plan resolved for it.
 //
-// One component at a time, every language in the one loop: scanners stream
-// their output live, and running one language's components ahead of
-// another's would reorder that stream whenever a declaration interleaves
-// languages.
+// Every component whose setup does not run is answered before the first setup
+// starts. A setup is the change's own code, so ahead of those checks it could
+// change the tree they read or the cached tools they run. One that needs what
+// another component's setup makes therefore declares its own.
+//
+// Within each of the two, plan order, one component at a time and every
+// language together: scanners stream their output live, and a reader follows
+// that stream by the declaration.
 //
 // A check's outcome is data in the Out, never this stage's error. The one
 // error is a plan entry naming a language no check here handles, which is
 // refused before any check runs.
 func RunChecks(ctx context.Context, in RunChecksIn) (RunChecksOut, error) {
+	checksFor := checksFor
+	if in.DependenciesOnly {
+		checksFor = advisoriesFor
+	}
 	for _, p := range in.Plan {
 		if p.Disposition != Scan {
 			continue
@@ -74,26 +85,96 @@ func RunChecks(ctx context.Context, in RunChecksIn) (RunChecksOut, error) {
 		}
 	}
 	out := make([]Checked, len(in.Plan))
-	for i, p := range in.Plan {
-		if p.Disposition != Scan {
-			continue
-		}
-		dirs, vars := in.Environment.Declared(p.Component)
-		warnDeclaredEnv(in.Diagnostics, p.Component.Name, dirs, vars, p.Env.Check)
+	for _, afterSetup := range []bool{false, true} {
+		for i, p := range in.Plan {
+			if p.Disposition != Scan || in.runsSetup(p) != afterSetup {
+				continue
+			}
+			dirs, vars := in.Environment.Declared(p.Component)
+			warnDeclaredEnv(in.Diagnostics, p.Component.Name, dirs, vars, p.Env.Check)
 
-		check, _ := checksFor(p.Lang)
-		results := check(ctx, p.Dir, p.Env, p.ToolchainKey)
-		labelledResults := labelled(results, p.Component.Name, p.Component.Dir)
-		out[i] = Checked{
-			Results: labelledResults,
-			// Read before labelled's suffix makes the gate prose: this is the
-			// one place the bare gate and the component are both still
-			// structured.
-			Crashes:  crashesOf(results, p.Component.Name),
-			Findings: anchoredFindings(labelledResults, in.Changed),
+			check, _ := checksFor(p.Lang)
+			out[i] = checkComponent(ctx, in, p, check)
 		}
 	}
 	return RunChecksOut{Checks: out}, nil
+}
+
+// runsSetup reports whether this scan runs p's setup before its checks and its
+// teardown after them.
+//
+// Never under DependenciesOnly. That scan is the evidence a change is exempted
+// on, so it runs no command the change controls: a dependency's install script
+// reached through setup could write the evidence itself.
+func (in RunChecksIn) runsSetup(p Planned) bool {
+	return p.Component.SetupBeforeScan && !in.DependenciesOnly
+}
+
+// runCommands runs a component's setup or teardown list in order, stopping at
+// the first failure. It answers that failure and nothing when every command
+// succeeded: a passing row would read as a check that looked at the code.
+//
+// The commands run the change's own code, so env is the child's whole
+// environment: an inherited one hands that code every credential the scan holds.
+//
+// A failed setup does not stop the component's checks. What they find is still
+// worth reading, the ones that cannot compile say so themselves, and the
+// setup's own failing row keeps the scan from passing.
+func runCommands(ctx context.Context, w io.Writer, p Planned, env []string, kind string, cmds []string) []executil.Result {
+	for _, cmd := range cmds {
+		_, _ = fmt.Fprintf(w, "%s: running %s for its checks: %s\n", p.Component.Name, kind, cmd)
+		// Through a shell, because these are free-form and repository-authored:
+		// the same lines `lydite test` hands to one.
+		r := executil.RunForegroundIsolatedEnv(ctx, p.Dir, env, w, "sh", "-c", cmd)
+		if r.OutputHeldOpen {
+			_, _ = fmt.Fprintf(w, "warning: %s: a %s command left a process holding its output, which is now closed to it; redirect that process's output, to a file or /dev/null: %s\n", p.Component.Name, kind, cmd)
+		}
+		if !r.Ok() {
+			r.Name = kind
+			r.Detail = strings.Join(append([]string{fmt.Sprintf("%s failed in %s: %v", cmd, p.Component.Dir, r.Err)}, executil.Tail(r.Output)...), "\n")
+			return []executil.Result{r}
+		}
+	}
+	return nil
+}
+
+// checkComponent runs check over one component, between its setup and its
+// teardown where runsSetup says they run.
+//
+// Neither runs for a component reached after ctx is cancelled: its setup
+// never starts, so its teardown has nothing of the scan's to undo.
+func checkComponent(ctx context.Context, in RunChecksIn, p Planned, check languageChecks) Checked {
+	prepares := in.runsSetup(p) && ctx.Err() == nil
+	var lifecycle []executil.Result
+	var env []string
+	if prepares {
+		env = in.Environment.Isolated(p.Env.Check)
+		lifecycle = runCommands(ctx, in.Diagnostics, p, env, "setup", p.Component.Setup)
+	}
+	results := check(ctx, p.Dir, p.Env, p.ToolchainKey)
+	// A tool can run cleanly over a tree its setup did not finish, having never
+	// seen the code setup generates. Taken as a whole answer, its missing claims
+	// would resolve findings that are still open.
+	if len(lifecycle) > 0 {
+		for i := range results {
+			results[i].Crashed = true
+		}
+	}
+	if prepares {
+		// The run's own context may already be cancelled, and a cancelled
+		// teardown leaves behind what setup made.
+		lifecycle = append(lifecycle, runCommands(context.WithoutCancel(ctx), in.Diagnostics, p, env, "teardown", p.Component.Teardown)...)
+	}
+	labelledResults := labelled(append(lifecycle, results...), p.Component.Name, p.Component.Dir)
+	return Checked{
+		Results: labelledResults,
+		// Read before labelled's suffix makes the gate prose: this is the one
+		// place the bare gate and the component are both still structured. The
+		// checks alone, since setup and teardown make no claims for a bucket to
+		// hold.
+		Crashes:  crashesOf(results, p.Component.Name),
+		Findings: anchoredFindings(labelledResults, in.Changed),
+	}
 }
 
 // languageChecks runs one language's checks in a component's directory.
@@ -121,6 +202,25 @@ func checksFor(lang runner.Lang) (languageChecks, error) {
 		}, nil
 	default:
 		return nil, fmt.Errorf("%q is planned for scanning and has no language checks", lang)
+	}
+}
+
+// advisoriesFor is the advisory check a language runs, and no check at all for
+// a language that has none. Every language with checks is named, as in
+// checksFor: a language with an advisory check this did not name would report
+// its dependencies as read with nothing having read them.
+func advisoriesFor(lang runner.Lang) (languageChecks, error) {
+	switch lang {
+	case runner.Go:
+		return golang.CheckAdvisories, nil
+	case runner.Rust:
+		return func(ctx context.Context, dir string, env executil.Env, _ string) []executil.Result {
+			return rust.CheckAdvisories(ctx, dir, env)
+		}, nil
+	case runner.TypeScript, runner.Shell:
+		return func(context.Context, string, executil.Env, string) []executil.Result { return nil }, nil
+	default:
+		return nil, fmt.Errorf("%q is planned for scanning and has no advisory check stated for it", lang)
 	}
 }
 

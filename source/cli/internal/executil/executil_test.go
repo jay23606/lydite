@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -123,6 +124,60 @@ func TestRunQuietIsolatedEnvWithNilCarriesNothing(t *testing.T) {
 	r := RunQuietIsolatedEnv(context.Background(), t.TempDir(), nil, "sh", "-c", "env")
 	if strings.Contains(r.Output, "A_SECRET_THIS_PROCESS_HOLDS") {
 		t.Errorf("a nil environment inherited this process's own:\n%s", r.Output)
+	}
+}
+
+// An isolated environment is check and the ambient variables it is given that
+// are set and that check does not declare, with PATH always among them. A key
+// carried twice leaves which value a child reads to its libc.
+func TestIsolatedEnvIsCheckAndTheNamedAmbientVariablesItDoesNotDeclare(t *testing.T) {
+	t.Setenv("PATH", "/ambient/bin")
+	t.Setenv("HOME", "/ambient/home")
+	t.Setenv("TMPDIR", "/ambient/tmp")
+	t.Setenv("A_SECRET_THIS_PROCESS_HOLDS", "leaked-if-this-test-fails")
+	ambient := []string{"HOME", "TMPDIR", "LYDITE_UNSET_VARIABLE"}
+
+	for _, tc := range []struct{ check, want []string }{
+		{nil, []string{"PATH=/ambient/bin", "HOME=/ambient/home", "TMPDIR=/ambient/tmp"}},
+		{[]string{"SQLX_OFFLINE=true", "HOME=/declared/home"},
+			[]string{"SQLX_OFFLINE=true", "HOME=/declared/home", "PATH=/ambient/bin", "TMPDIR=/ambient/tmp"}},
+		{[]string{"PATH=/declared/bin"}, []string{"PATH=/declared/bin", "HOME=/ambient/home", "TMPDIR=/ambient/tmp"}},
+	} {
+		if got := IsolatedEnv(tc.check, ambient); !slices.Equal(got, tc.want) {
+			t.Errorf("IsolatedEnv(%q) = %q, want %q", tc.check, got, tc.want)
+		}
+	}
+}
+
+// withTerminal answers for this process's controlling terminal.
+func withTerminal(t *testing.T, terminal bool) {
+	t.Helper()
+	prev := hasTerminal
+	hasTerminal = func() bool { return terminal }
+	t.Cleanup(func() { hasTerminal = prev })
+}
+
+// A command that prompts on the terminal is stopped by the kernel outside the
+// foreground group, so with one this stays in the caller's, and without one it
+// leads its own. Either way it holds only what it is given.
+func TestRunForegroundIsolatedEnvSharesTheCallersProcessGroupOnlyWithATerminal(t *testing.T) {
+	t.Setenv("LYDITE_SECRET_TOKEN", "leaked-if-this-test-fails")
+	for _, terminal := range []bool{true, false} {
+		withTerminal(t, terminal)
+		var out bytes.Buffer
+		r := RunForegroundIsolatedEnv(context.Background(), t.TempDir(), []string{"PATH=" + os.Getenv("PATH")}, &out,
+			"sh", "-c", "echo $$; ps -o pgid= -p $$; echo token=$LYDITE_SECRET_TOKEN")
+		got := strings.Fields(out.String())
+		if !r.Ok() || len(got) != 3 || got[2] != "token=" {
+			t.Fatalf("terminal %v: output = %q, err = %v", terminal, out.String(), r.Err)
+		}
+		want := got[0]
+		if terminal {
+			want = strconv.Itoa(syscall.Getpgrp())
+		}
+		if got[1] != want {
+			t.Errorf("terminal %v: process group %s, want %s", terminal, got[1], want)
+		}
 	}
 }
 
@@ -605,6 +660,88 @@ func TestRunOutputBoundedKeepsAZeroExitWhenAGrandchildHoldsTheOutput(t *testing.
 		t.Errorf("the run took %s, past the wait delay (%s)", elapsed, limit)
 	}
 	requireGone(t, pid)
+}
+
+// killOnCleanup stops a process a test deliberately leaves running.
+func killOnCleanup(t *testing.T, pid int) {
+	t.Helper()
+	t.Cleanup(func() {
+		if p, err := os.FindProcess(pid); err == nil {
+			_ = p.Kill()
+		}
+	})
+}
+
+// A setup may leave a server running for the checks, and one that kept the
+// command's output is not waited on past the wait delay nor killed at it, in
+// whichever group it runs.
+func TestRunForegroundIsolatedEnvReturnsAndLeavesABackgroundProcessRunning(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the background process is a unix shell's")
+	}
+	delay := shortWaitDelay(t)
+	for _, terminal := range []bool{true, false} {
+		withTerminal(t, terminal)
+		out := newPidOnFirstLine()
+
+		start := time.Now()
+		r := RunForegroundIsolatedEnv(context.Background(), t.TempDir(), []string{"PATH=" + os.Getenv("PATH")}, out, "sh", "-c", "sleep 30 & echo $!")
+		elapsed := time.Since(start)
+
+		pid := out.awaitPid(t)
+		killOnCleanup(t, pid)
+		if !r.Ok() || !r.OutputHeldOpen {
+			t.Errorf("terminal %v: err = %v, OutputHeldOpen = %v, want a success whose output was held open", terminal, r.Err, r.OutputHeldOpen)
+		}
+		if limit := delay + 2*time.Second; elapsed > limit {
+			t.Errorf("terminal %v: the run took %s, past the wait delay (%s)", terminal, elapsed, limit)
+		}
+		// A kill sent as the run returned has taken effect by then.
+		time.Sleep(100 * time.Millisecond)
+		if processGone(pid) {
+			t.Errorf("terminal %v: the background process was stopped with the command that started it", terminal)
+		}
+	}
+}
+
+// Cancelling ends the wait whoever holds the pipe. With no terminal it reaches
+// what the command started too, so nothing of it runs beside the next command.
+func TestRunForegroundIsolatedEnvReturnsOnCancelAndWithNoTerminalKillsTheWholeTree(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the grandchild is a unix shell's")
+	}
+	shortWaitDelay(t)
+	for _, terminal := range []bool{true, false} {
+		withTerminal(t, terminal)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		out := newPidOnFirstLine()
+
+		done := make(chan Result, 1)
+		go func() {
+			done <- RunForegroundIsolatedEnv(ctx, t.TempDir(), []string{"PATH=" + os.Getenv("PATH")}, out, "sh", "-c", holdsStdout)
+		}()
+		var pid int
+		select {
+		case pid = <-out.pid:
+			killOnCleanup(t, pid)
+		case <-time.After(10 * time.Second):
+			t.Fatal("the child never printed its grandchild's pid")
+		}
+		cancel()
+
+		select {
+		case r := <-done:
+			if r.Ok() {
+				t.Errorf("terminal %v: a cancelled run reported success", terminal)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("terminal %v: the run did not return after its context was cancelled", terminal)
+		}
+		if !terminal {
+			requireGone(t, pid)
+		}
+	}
 }
 
 // A group with no members left when the kill lands — the child exited on its

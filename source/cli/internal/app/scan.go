@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"go.vipengele.org/cli/spec"
@@ -21,6 +22,7 @@ import (
 	"lydite/lydite/internal/runner"
 	"lydite/lydite/internal/rust"
 	"lydite/lydite/internal/scanlang"
+	"lydite/lydite/internal/secrets"
 	"lydite/lydite/internal/semgrep"
 	"lydite/lydite/internal/shell"
 	scanstages "lydite/lydite/internal/stages/scan"
@@ -33,10 +35,11 @@ func newScanCmd() *spec.Command {
 	dir := spec.StringFlag("dir", "root directory to scan", spec.Default("."))
 	diffBase := spec.StringFlag("diff-base", `only report findings introduced since this commit ("auto" resolves the merge-base with the base branch); empty scans everything`)
 	baseBranch := spec.StringFlag("base-branch", baseBranchUsage)
+	dependenciesOnly := spec.BoolFlag("dependencies-only", "run only the licence gate and the advisory checks, which read a component's dependencies and not its code; with --diff-base, nothing runs and no report is written when the change touches no dependency manifest")
 	return &spec.Command{
 		Name:    "scan",
 		Summary: "Run code-quality and security checks for every declared component",
-		Flags:   []spec.Flag{dir, diffBase, baseBranch},
+		Flags:   []spec.Flag{dir, diffBase, baseBranch, dependenciesOnly},
 		Run: func(ctx context.Context, inv *spec.Invocation) error {
 			// Both before the flow runs: the report's clock starts here, so the
 			// duration on the verdict line covers the scan and not just its
@@ -47,6 +50,23 @@ func newScanCmd() *spec.Command {
 			rep := ui.NewReport("scan")
 			root, stderr := dir.Get(inv), inv.Env.Stderr
 
+			if dependenciesOnly.Get(inv) && diffBase.Get(inv) != "" {
+				changed, err := scanflow.ManifestsChanged(ctx, root, diffBase.Get(inv), baseBranch.Get(inv))
+				if err != nil {
+					return scanError(err)
+				}
+				if !changed.Changed {
+					// Shown and not saved: a document would be read as the
+					// evidence of a scan, and none ran.
+					rep.Add(ui.Row{
+						Status: contract.StatusUnmeasured,
+						Label:  "scan",
+						Value:  "nothing ran — the change touches no dependency manifest, and --dependencies-only answers for nothing else",
+					})
+					return rep.Write(inv.Env.Stdout, asJSON, inv.Output.Color(spec.Stdout))
+				}
+			}
+
 			scan, err := scanflow.New()
 			if err != nil {
 				return err
@@ -56,12 +76,13 @@ func newScanCmd() *spec.Command {
 				DiffBase:    diffBase.Get(inv),
 				BaseBranch:  baseBranch.Get(inv),
 				Toolchains:  scanToolchains{stderr},
-				Environment: scanEnvironment{},
+				Environment: scanEnvironment{stderr},
 				Diagnostics: stderr,
 				// `semgrep ci` scopes itself to the diff when a token is set,
 				// which decides the base Semgrep is handed. Read here because
 				// no stage reads the process environment.
-				SemgrepAppToken: os.Getenv(semgrep.AppTokenEnv) != "",
+				SemgrepAppToken:  os.Getenv(semgrep.AppTokenEnv) != "",
+				DependenciesOnly: dependenciesOnly.Get(inv),
 			}.Inputs())
 			if err != nil {
 				return scanError(err)
@@ -73,7 +94,7 @@ func newScanCmd() *spec.Command {
 				return fmt.Errorf("scan interrupted: %w", ctx.Err())
 			}
 
-			if err := recordComponents(rep, root, r); err != nil {
+			if err := recordComponents(rep, root, r, dependenciesOnly.Get(inv)); err != nil {
 				return err
 			}
 			scanned, err := rootScanned(r)
@@ -110,12 +131,40 @@ func newScanCmd() *spec.Command {
 				})
 			}
 
+			// Absent rows for the checks this run left out would read as checks
+			// that ran and found nothing, and so would their absent findings to
+			// a recording, which resolves every open finding of a gate it takes
+			// as having answered.
+			if dependenciesOnly.Get(inv) {
+				rep.AddCrashed(contract.Crash{Gate: semgrep.Gate}, contract.Crash{Gate: secrets.Gate})
+				rep.Add(ui.Row{
+					Status: contract.StatusUnmeasured,
+					Label:  "scan",
+					Value:  "only the licence gate and the advisory checks ran — --dependencies-only",
+				})
+			}
+
 			// Root-scoped, so each crash names no component — the bucket
 			// their findings already sit in.
 			rep.AddCrashed(scanned.crashes...)
 			return report(inv.Env.Stdout, rep, root, scanned.results, scanned.findings, asJSON, inv.Output.Color(spec.Stdout))
 		},
 	}
+}
+
+// gatesLeftOut is each gate of a component a dependencies-only scan does not
+// run, as a gate whose findings are not a complete answer: every one but the
+// advisory check and the licence gate.
+func gatesLeftOut(component string, lang runner.Lang) []contract.Crash {
+	var out []contract.Crash
+	for _, gate := range scannerGates(lang) {
+		switch gate {
+		case golang.GateGovulncheck, rust.GateAudit, licence.Gate:
+		default:
+			out = append(out, contract.Crash{Gate: gate, Component: component})
+		}
+	}
+	return out
 }
 
 // scanToolchains is the toolchain provisioning the scan flow is handed: the
@@ -130,11 +179,53 @@ func (t scanToolchains) Ensure(ctx context.Context, dir string, cfg config.Confi
 // `lydite test` composes it for the component's suite: a Rust component
 // declaring SQLX_OFFLINE or a Go one declaring CGO_ENABLED needs it to build at
 // all. No invocation directories, since scan runs lydite's own pinned tools by
-// absolute path.
-type scanEnvironment struct{}
+// absolute path. It names on the command's stderr what it keeps from a
+// component's setup.
+type scanEnvironment struct{ stderr io.Writer }
 
 func (scanEnvironment) Compose(tc *toolchain.Env, c component.Component) []string {
 	return childEnv(tc, c, runner.Invocation{})
+}
+
+// setupAmbientVars are the ambient variables a component's setup and teardown
+// get beside the component's own: where a package manager keeps its state, and
+// how a download leaves the machine. The commands execute the change's own
+// code, so a variable is here only if it is no credential of lydite's or the
+// job's. A proxy's URL can hold one, and Isolated drops it when it does. A
+// setup that needs another variable declares it in the component's env:.
+var setupAmbientVars = []string{
+	"HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TMP", "TEMP", "CI",
+	"CARGO_HOME", "RUSTUP_HOME", "GOPATH", "GOCACHE", "GOMODCACHE",
+	"npm_config_cache", "PNPM_HOME",
+	"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+	"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+	"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS",
+}
+
+// proxyURLVars are the setupAmbientVars whose value is a proxy's URL.
+var proxyURLVars = []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"}
+
+// Isolated keeps an ambient proxy whose URL can hold a user and password from
+// the change's own code, and warns with its name alone. The commands then
+// connect directly, so a download that needs that proxy fails with its own
+// network error. A proxy the component declares is its own, and passes.
+func (e scanEnvironment) Isolated(check []string) []string {
+	env := executil.IsolatedEnv(check, setupAmbientVars)
+	var dropped []string
+	// IsolatedEnv puts check first, and what it adds from this process after.
+	ambient := slices.DeleteFunc(env[len(check):], func(kv string) bool {
+		name, value, _ := strings.Cut(kv, "=")
+		if !slices.Contains(proxyURLVars, name) || !strings.Contains(value, "@") {
+			return false
+		}
+		dropped = append(dropped, name)
+		return true
+	})
+	if len(dropped) > 0 {
+		_, _ = fmt.Fprintf(e.stderr, "warning: setup and teardown run without %s, whose URL can hold a credential; a download in them needs a proxy whose URL holds none\n",
+			strings.Join(dropped, ", "))
+	}
+	return env[:len(check)+len(ambient)]
 }
 
 func (scanEnvironment) Declared(c component.Component) (dirs, vars []string) {
@@ -159,7 +250,7 @@ func scanError(err error) error {
 // A scanned component's check results and licence verdict sit at the same
 // index as its plan entry, which is what keeps one component's verdict from
 // ever being rendered under another's name.
-func recordComponents(rep *ui.Report, root string, r *flow.Result) error {
+func recordComponents(rep *ui.Report, root string, r *flow.Result, dependenciesOnly bool) error {
 	planned, err := flow.Output[scanstages.PlanComponentsOut](r, scanflow.StagePlanComponents)
 	if err != nil {
 		return err
@@ -205,6 +296,9 @@ func recordComponents(rep *ui.Report, root string, r *flow.Result) error {
 		case scanstages.Scan:
 			ch := checked.Checks[i]
 			rep.AddCrashed(ch.Crashes...)
+			if dependenciesOnly {
+				rep.AddCrashed(gatesLeftOut(name, p.Lang)...)
+			}
 			record(rep, root, ch.Results, ch.Findings)
 			recordLicence(rep, name, p.Lang, gated.Licences[i])
 		default:
