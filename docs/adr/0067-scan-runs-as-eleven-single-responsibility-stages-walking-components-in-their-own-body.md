@@ -6,7 +6,7 @@ every declared component — so the question this record answers is where that w
 that `internal/flow` runs a fixed, declared list of stages and cannot fan a stage out once per
 component.
 
-## Eleven stages, one responsibility each, in today's execution order
+## Eleven stages, one responsibility each, in execution order
 
 | # | Stage | Responsibility |
 |---|---|---|
@@ -17,16 +17,22 @@ component.
 | 5 | `provision-toolchains` | each scan unit's language toolchain |
 | 6 | `warn-unscanned` | names source no component scans, on the injected diagnostics writer |
 | 7 | `plan-components` | pure classification, in declaration order, into `[]Planned` |
-| 8 | `run-checks` | each planned component's language checks, streamed as they run |
-| 9 | `gate-licences` | each planned component's licence verdict |
-| 10 | `semgrep` | Semgrep over the scan root, under `When(SemgrepEnabled)` |
-| 11 | `secrets` | gitleaks over the scan root, under `When(SecretsEnabled)` |
+| 8 | `semgrep` | Semgrep over the scan root, under `When(SemgrepEnabled)` |
+| 9 | `secrets` | gitleaks over the scan root, under `When(SecretsEnabled)` |
+| 10 | `run-checks` | each planned component's language checks, streamed as they run |
+| 11 | `gate-licences` | each planned component's licence verdict |
+
+The two root-scoped scanners run before `run-checks`, because that stage runs the `setup:` a component
+opts into the scan ([ADR 0091](0091-a-component-opts-its-setup-into-the-scan.md)), which could change
+what they read. Their output streams ahead of every component's, and the report still lists their rows
+last, since the CLI reads each stage's output by name.
 
 `internal/flow.Run` executes a declared list of stages, one call each — it has no notion of
 running one stage N times, once per item some earlier stage produced. A stage that has to act on
 every declared component therefore walks `[]component.Component` or the `[]Planned` an earlier
 stage produced in its own body, in declaration order, the same way `plan-components`,
-`run-checks` and `gate-licences` each do. `run-checks` and `gate-licences` both return a slice the
+`run-checks` and `gate-licences` each do. `run-checks` walks it in two parts, each in declaration
+order: the components whose setup does not run, then those whose setup does. `run-checks` and `gate-licences` both return a slice the
 same length as, and at the same index as, `[]Planned`: a plan entry that is not `Scan` reads back
 as the zero value in each, so one component's check results or licence verdict can never be read
 as another's under a shared but wrongly-offset index.
@@ -38,12 +44,18 @@ considered, and rejected because every scanner streams its own output live to st
 under `--json` — in the order its component is reached. A declaration that interleaves languages
 (Go, then a raw command, then Rust, then Go again) reached in one pass reproduces that interleaving
 exactly; four stages each running their own language start to finish would group the stream by
-language instead, however the declaration itself is ordered. One stage, one pass over the plan, is
-what keeps the byte stream identical to what the command produced before this move.
+language instead, however the declaration itself is ordered. One stage walking the whole plan is
+what keeps their part of the byte stream identical to what the command produced before this move.
+
+A component that opts its setup into the scan is the one exception: it is checked after every
+component whose setup does not run, wherever it is declared, because its setup could change what they
+read ([ADR 0091](0091-a-component-opts-its-setup-into-the-scan.md)). The stream then differs from the
+declaration, and the report does not, since each answer keeps its plan index. A declaration with no
+such component, and any `--dependencies-only` scan, is walked in one pass.
 
 ### The licence gate is its own stage because its path is quiet
 
-`gate-licences` is a twelfth candidate for `run-checks`'s single pass rather than a stage of its
+`gate-licences` is a twelfth candidate for `run-checks`'s walk rather than a stage of its
 own, and splitting it out is safe for a reason specific to it: every call on the licence path is
 quiet. `go list`, cargo-deny and `git worktree` all run through `executil.RunQuiet*`, and
 TypeScript's gate only reads files off disk — none of it writes to the stream a check's own tool

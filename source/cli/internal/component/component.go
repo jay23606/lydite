@@ -168,6 +168,10 @@ type Component struct {
 	// and declare that directory in Occupies, so the two writes collide the
 	// way Occupies already handles.
 	Setup []string `yaml:"setup,omitempty"`
+	// SetupBeforeScan runs Setup before the scan's checks too, for a
+	// component whose code does not compile without what Setup provides, and
+	// Teardown after them. A dependencies-only scan runs neither.
+	SetupBeforeScan bool `yaml:"setup_before_scan,omitempty"`
 	// Teardown runs after the suite, including after a failure: leaked
 	// containers and leftover data poison the next local run.
 	Teardown []string `yaml:"teardown,omitempty"`
@@ -353,6 +357,9 @@ func (f File) validate(source string, strict bool) error {
 			return fmt.Errorf("%s: %w", where, err)
 		}
 		if err := validateInvocation(where, c); err != nil {
+			return err
+		}
+		if err := validateSetupBeforeScan(where, c, strict); err != nil {
 			return err
 		}
 		if err := validateSuiteKeys(where, c, strict); err != nil {
@@ -584,7 +591,8 @@ func langNames() []string {
 // among them, because a component's declared environment reaches its scan's
 // checks too. Another component naming this one in its own depends_on is
 // unaffected: a change to what a suite invokes is an invalidation edge whether
-// or not the target has a suite of its own.
+// or not the target has a suite of its own. Setup and teardown are not among
+// them under setup_before_scan either, because the scan runs both.
 //
 // Only when this tree is the one being configured, the same leniency unknown
 // keys receive: a historical tree carrying one of these still describes a
@@ -603,8 +611,8 @@ func validateSuiteKeys(where string, c Component, strict bool) error {
 		{"occupies", len(c.Occupies) > 0},
 		{"depends_on", len(c.DependsOn) > 0},
 		{"compose", c.Compose.Declared()},
-		{"setup", len(c.Setup) > 0},
-		{"teardown", len(c.Teardown) > 0},
+		{"setup", len(c.Setup) > 0 && !c.SetupBeforeScan},
+		{"teardown", len(c.Teardown) > 0 && !c.SetupBeforeScan},
 		{"mutation", c.Mutation != nil},
 		{"api_surface", c.APISurface != nil},
 	} {
@@ -615,6 +623,24 @@ func validateSuiteKeys(where string, c Component, strict bool) error {
 	if len(keys) > 0 {
 		return fmt.Errorf("%s: %s configures a suite, and this component declares none — declare a runner or command, or remove it",
 			where, strings.Join(keys, ", "))
+	}
+	return nil
+}
+
+// validateSetupBeforeScan refuses setup_before_scan on a component with no setup
+// to run, or with no language for a check to be in. A language lydite has no
+// scanner for is accepted: the scan reports that component as unscanned.
+//
+// Only when this tree is the one being configured, for validateSuiteKeys'
+// reason.
+func validateSetupBeforeScan(where string, c Component, strict bool) error {
+	switch {
+	case !strict || !c.SetupBeforeScan:
+		return nil
+	case len(c.Setup) == 0:
+		return fmt.Errorf("%s: setup_before_scan runs the component's setup before its scan, and this component declares no setup", where)
+	case c.ScanLang() == "":
+		return fmt.Errorf("%s: setup_before_scan runs the component's setup before its scan, and this component declares no language to scan", where)
 	}
 	return nil
 }
