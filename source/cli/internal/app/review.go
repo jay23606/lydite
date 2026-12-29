@@ -80,6 +80,8 @@ and keeps every property of the status; the two are alternatives, not a ladder.`
 		Flags:    []spec.Flag{dir, base, baseBranch, doPublish, statusOutPath, eventPath, surfacesPath, reports},
 		Commands: []*spec.Command{newReviewCompareCmd()},
 		Run: func(ctx context.Context, inv *spec.Invocation) error {
+			asJSON := inv.Output.JSON()
+			streamDiagnostics(asJSON)
 			statusOut, publish := statusOutPath.Get(inv), doPublish.Get(inv)
 			// Refused before anything is measured. A flag that renders what
 			// another flag decides, given on its own, would otherwise leave a
@@ -106,7 +108,7 @@ and keeps every property of the status; the two are alternatives, not a ladder.`
 				Publish:       publish,
 				PostsDirectly: publish && statusOut == "",
 				RendersOnly:   publish && statusOut != "",
-			}, inv.Output.JSON(), inv.Output.Color(spec.Stdout))
+			}, asJSON, inv.Output.Color(spec.Stdout))
 		},
 	}
 }
