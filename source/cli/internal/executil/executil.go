@@ -77,7 +77,8 @@ type Result struct {
 	// non-zero when it finds something, and Biome's wrapper sets Err to say it
 	// did, so a failing result means "crashed or found something" and cannot
 	// tell the two apart on its own. Each wrapper decides it from what only
-	// that tool's own report can say.
+	// that tool's own report can say, and the scan sets it on every check that
+	// ran after its component's setup failed, which no report can know.
 	//
 	// False is the zero value, and it is the wrong answer for a result built
 	// by hand on a failure path before any wrapper ran — an install that
@@ -110,10 +111,12 @@ type Result struct {
 	// OutputHeldOpen reports that the command exited zero while something it
 	// started still held its stdout or stderr open, so the output copy was
 	// abandoned after the wait delay rather than read to its end. Only
-	// RunOutputBounded sets it. It is not a failure: Err stays nil, since the
-	// exit status is the command's answer, and Output may be missing whatever
-	// that descendant wrote after the cut. A command that exited non-zero or
-	// was killed reports that status alone, as os/exec does.
+	// RunOutputBounded, RunOutputIsolatedEnv and RunForegroundIsolatedEnv set
+	// it, and only the last leaves that descendant running. It is not a
+	// failure: Err stays nil, since the exit status is the command's answer,
+	// and Output may be missing whatever that descendant wrote after the cut. A
+	// command that exited non-zero or was killed reports that status alone, as
+	// os/exec does.
 	OutputHeldOpen bool
 }
 
@@ -184,7 +187,7 @@ func RunEnv(ctx context.Context, dir string, extraEnv []string, name string, arg
 // the one component that failed among the ones that did not. The caller
 // decides what out is — a log file, or a log file and the terminal both.
 func RunOutput(ctx context.Context, dir string, extraEnv []string, out io.Writer, name string, args ...string) Result {
-	return runTo(ctx, dir, extraEnv, out, out, 0, false, false, name, args...)
+	return runTo(ctx, dir, extraEnv, out, out, 0, waitedOut, false, name, args...)
 }
 
 // RunOutputBounded is RunOutput with a ceiling, in bytes, on the memory the
@@ -201,10 +204,10 @@ func RunOutput(ctx context.Context, dir string, extraEnv []string, out io.Writer
 // The command runs as the leader of a process group of its own, and a done
 // context kills the whole group: a mutant's suite is a tree — npx, node, its
 // workers — and a deadline that reaches only the root leaves the rest holding
-// the output pipes, so the wait for them never returns. Off unix the command
-// runs as RunOutput's does.
+// the output pipes, so the wait for them never returns. Off unix there is no
+// group, so a done context reaches the root alone and only the wait is bounded.
 func RunOutputBounded(ctx context.Context, dir string, extraEnv []string, out io.Writer, maxMemory int64, name string, args ...string) Result {
-	return runTo(ctx, dir, extraEnv, out, out, maxMemory, true, false, name, args...)
+	return runTo(ctx, dir, extraEnv, out, out, maxMemory, killedWhole, false, name, args...)
 }
 
 // RunOutputIsolatedEnv is RunOutputBounded with no memory ceiling and the
@@ -215,7 +218,28 @@ func RunOutputBounded(ctx context.Context, dir string, extraEnv []string, out io
 // configuration a parent git set, and one inheriting HOME reads that home's
 // .netrc. A nil env is an empty environment, never this process's own.
 func RunOutputIsolatedEnv(ctx context.Context, dir string, env []string, out io.Writer, name string, args ...string) Result {
-	return runTo(ctx, dir, env, out, out, 0, true, true, name, args...)
+	return runTo(ctx, dir, env, out, out, 0, killedWhole, true, name, args...)
+}
+
+// RunForegroundIsolatedEnv is RunOutput with the child's environment being env
+// entirely, for the reason RunQuietIsolatedEnv gives.
+//
+// It runs the setup and teardown a scanned repository declares, and whether
+// there is a controlling terminal decides who stops what they start. With one,
+// the command shares this process's group: the kernel stops a sudo that
+// prompts from any other, and an interrupt typed there reaches the command and
+// everything it started. A done context then kills the command alone, so a
+// signal sent to this process only leaves what the command started running.
+// With none, the command leads its own group, and a done context kills all of
+// it before this returns, so the next command never runs beside what is left
+// of this one. A process that leaves the group itself is not reached.
+//
+// A process the command leaves in the background is left running, since a
+// setup may start a server for the checks to use. One still holding the
+// command's output is waited on for groupWaitDelay and answered as
+// OutputHeldOpen. Its pipe is closed by then, so its next write there fails.
+func RunForegroundIsolatedEnv(ctx context.Context, dir string, env []string, out io.Writer, name string, args ...string) Result {
+	return runTo(ctx, dir, env, out, out, 0, outlivesExit, true, name, args...)
 }
 
 // RunQuiet captures output without streaming it.
@@ -293,6 +317,38 @@ func RunQuietIsolatedEnv(ctx context.Context, dir string, env []string, name str
 	return res
 }
 
+// IsolatedEnv is the environment for a RunQuietIsolatedEnv or
+// RunForegroundIsolatedEnv child that runs the scanned tree's own code: check, plus
+// PATH and whichever of the ambient variables check does not already declare,
+// and nothing else this process's own environment carries.
+//
+// check wins on a shared key rather than the two being concatenated and left to
+// whichever libc's getenv() the child runs happens to prefer: a declared HOME
+// is a deliberate choice the caller made, not a value this isolation should
+// second-guess.
+//
+// PATH is carried whatever ambient names: toolchain.Compose adds no PATH entry
+// at all when there are no directories to add — an already-satisfied
+// toolchain, or provisioning off — and a child started with none finds no tool.
+func IsolatedEnv(check, ambient []string) []string {
+	declared := map[string]bool{}
+	for _, kv := range check {
+		if key, _, ok := strings.Cut(kv, "="); ok {
+			declared[key] = true
+		}
+	}
+	env := append([]string{}, check...)
+	for _, key := range append([]string{"PATH"}, ambient...) {
+		if declared[key] {
+			continue
+		}
+		if v, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+v)
+		}
+	}
+	return env
+}
+
 // resolve finds name on the PATH the child is being given, rather than on the
 // one this process happens to have.
 //
@@ -354,19 +410,33 @@ func resolve(dir, name string, extraEnv []string) string {
 }
 
 func run(ctx context.Context, dir string, extraEnv []string, name string, args ...string) Result {
-	return runTo(ctx, dir, extraEnv, streamTarget, os.Stderr, 0, false, false, name, args...)
+	return runTo(ctx, dir, extraEnv, streamTarget, os.Stderr, 0, waitedOut, false, name, args...)
 }
 
-// groupWaitDelay is how long Wait keeps reading a grouped command's output
-// after the command exits or its context is done, before it closes the pipes
-// and returns without whatever still holds them.
+// descendants is what becomes of the processes a command starts.
+type descendants int
+
+const (
+	// waitedOut shares this process's group, and the command is waited on
+	// until everything holding its output has let go.
+	waitedOut descendants = iota
+	// killedWhole is a process group of the command's own, killed when its
+	// context is done and when something in it outlives the command.
+	killedWhole
+	// outlivesExit leaves running what the command started once the command
+	// itself has exited — see RunForegroundIsolatedEnv for a done context.
+	outlivesExit
+)
+
+// groupWaitDelay is how long Wait keeps reading the output of a command that
+// is not waitedOut after the command exits or its context is done, before it
+// closes the pipes and returns without whatever still holds them.
 var groupWaitDelay = 5 * time.Second
 
-// runTo runs the command, and with grouped set runs it in a process group of
-// its own that a done context kills whole — see RunOutputBounded. With
-// isolated set, extraEnv is the child's whole environment rather than entries
-// layered onto this process's own.
-func runTo(ctx context.Context, dir string, extraEnv []string, stdout, stderr io.Writer, maxMemory int64, grouped, isolated bool, name string, args ...string) Result {
+// runTo runs the command, with started deciding what becomes of the processes
+// it starts. With isolated set, extraEnv is the child's whole environment
+// rather than entries layered onto this process's own.
+func runTo(ctx context.Context, dir string, extraEnv []string, stdout, stderr io.Writer, maxMemory int64, started descendants, isolated bool, name string, args ...string) Result {
 	cmd := exec.CommandContext(ctx, resolve(dir, name, extraEnv), args...) // #nosec G204 -- nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- name/args are static, hardcoded tool invocations, or a command from the scanned repository's own declaration; never shell-interpreted
 	cmd.Dir = dir
 	switch {
@@ -388,7 +458,10 @@ func runTo(ctx context.Context, dir string, extraEnv []string, stdout, stderr io
 	}
 	cmd.Stdout = io.MultiWriter(out, captured)
 	cmd.Stderr = io.MultiWriter(errOut, captured)
-	if grouped {
+	if started != waitedOut {
+		cmd.WaitDelay = groupWaitDelay
+	}
+	if started == killedWhole || started == outlivesExit && !hasTerminal() {
 		ownGroup(cmd)
 	}
 	res := Result{Name: name, Args: args, MemoryLimit: maxMemory}
@@ -406,11 +479,14 @@ func runTo(ctx context.Context, dir string, extraEnv []string, stdout, stderr io
 	res.Err = cmd.Wait()
 	// os/exec answers ErrWaitDelay only when the command itself exited zero
 	// and nothing else went wrong, so the exit status is the result and the
-	// held pipe is recorded beside it. Whatever held the pipe is killed with
-	// the group: the leader has exited, and nothing else would stop it.
-	if grouped && errors.Is(res.Err, exec.ErrWaitDelay) {
+	// held pipe is recorded beside it. Whatever held a killedWhole command's
+	// pipe is killed with the group: the leader has exited, and nothing else
+	// would stop it.
+	if errors.Is(res.Err, exec.ErrWaitDelay) {
 		res.OutputHeldOpen = true
-		_ = killGroup(cmd.Process.Pid)
+		if started == killedWhole {
+			_ = killGroup(cmd.Process.Pid)
+		}
 		if cmd.ProcessState != nil && cmd.ProcessState.Success() {
 			res.Err = nil
 		}
@@ -441,6 +517,27 @@ func (l *lockedWriter) Write(p []byte) (int, error) {
 // CI log, and the document stays parseable. Data on stdout, diagnostics on
 // stderr — the split every other tool makes.
 var streamTarget io.Writer = os.Stdout
+
+// TailLines is how much of a failing command's output goes under its row.
+//
+// Enough for a panic and its first frames, or a test runner's summary and the
+// failure above it; small enough that a component failing does not reprint its
+// whole suite. The rest is in the log, which the row names.
+const TailLines = 40
+
+// Tail returns the last lines of output, for the detail under a failing row.
+//
+// The cause is put next to the verdict deliberately. It is already in the log
+// and, when streaming, already on the terminal — but a reader looking at a red
+// row should not have to scroll past another component's container lifecycle
+// to find out what happened, which is exactly what a real CI log does to them.
+func Tail(output string) []string {
+	lines := strings.Split(strings.TrimRight(output, "\n"), "\n")
+	if len(lines) == 1 && strings.TrimSpace(lines[0]) == "" {
+		return nil
+	}
+	return lines[max(0, len(lines)-TailLines):]
+}
 
 // StreamTo redirects live command output. Call it once, from the command
 // layer, before any Run; it is not safe to change while a command is running.

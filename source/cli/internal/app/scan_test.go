@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -19,7 +21,6 @@ import (
 	"lydite/lydite/internal/flow"
 	scanflow "lydite/lydite/internal/flows/scan"
 	"lydite/lydite/internal/golang"
-	"lydite/lydite/internal/gotool"
 	"lydite/lydite/internal/licence"
 	"lydite/lydite/internal/orphan"
 	"lydite/lydite/internal/runner"
@@ -175,29 +176,26 @@ func TestScanRefusesARepositoryThatDeclaresNoComponents(t *testing.T) {
 // crashed. The flow stops at the next stage boundary on its own; only a
 // cancellation landing inside the last stage returns without a stage error, so
 // that is where the command itself has to refuse to write a document. The
-// secret gate is the last stage, and its gitleaks here announces itself and then
-// blocks, so the cancellation lands while it runs.
+// licence gate is the last stage, and the go list it reads a component's
+// dependencies with announces itself here and then blocks, so the cancellation
+// lands while it runs. The same go refuses every install, so no check runs.
 func TestAnInterruptedScanWritesNoReport(t *testing.T) {
 	cache := t.TempDir()
 	t.Setenv("HOME", cache)
 	t.Setenv("XDG_CACHE_HOME", cache)
-	binDir, err := gotool.BinDir("gitleaks", secrets.PinnedInputs()["source/cli/internal/secrets/gitleaks-pin/gitleaks"], "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(binDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
 	started := filepath.Join(cache, "started")
-	script := "#!/bin/sh\ntouch \"" + started + "\"\nexec sleep 60\n"
-	if err := os.WriteFile(filepath.Join(binDir, "gitleaks"), []byte(script), 0o700); err != nil { //nolint:gosec // a test executable
+	script := "#!/bin/sh\n[ \"$1\" = list ] || exit 1\ntouch \"" + started + "\"\nexec sleep 60\n"
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "go"), []byte(script), 0o700); err != nil { //nolint:gosec // a test executable
 		t.Fatal(err)
 	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	dir := t.TempDir()
-	writeLydite(t, dir, config.FileName, "semgrep:\n  enabled: false\n")
-	writeLydite(t, dir, component.FileName,
-		"components:\n  - name: legacy\n    dir: .\n    command: [\"make\", \"check\"]\n")
+	writeLydite(t, dir, config.FileName,
+		"toolchain:\n  enabled: false\nsemgrep:\n  enabled: false\nsecrets:\n  enabled: false\nlicence:\n  policy:\n    allow: [MIT]\n")
+	writeLydite(t, dir, component.FileName, "components:\n  - name: cli\n    dir: .\n    runner: go-test\n")
+	writeLydite(t, dir, "go.mod", "module x\n\ngo 1.26\n")
 	gitInit(t, dir)
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -215,7 +213,7 @@ func TestAnInterruptedScanWritesNoReport(t *testing.T) {
 
 	run := executeCmd(ctx, newScanCmd(), "scan", "--dir", dir)
 	if _, err := os.Stat(started); err != nil {
-		t.Fatalf("the scanner never started, so the cancellation did not land mid-check: %v", err)
+		t.Fatalf("go list never started, so the cancellation did not land mid-check: %v", err)
 	}
 	if !errors.Is(run.Err, context.Canceled) || !strings.Contains(run.Err.Error(), "scan interrupted") {
 		t.Fatalf("err = %v, want the scan's own interruption error", run.Err)
@@ -1289,6 +1287,84 @@ func TestDeclaredEnvReadsTheEnvironmentChildEnvComposed(t *testing.T) {
 	}
 }
 
+// Setup and teardown execute the change's own code, so neither may read a
+// credential the scan holds. PATH holds no go, so the component's checks fail
+// at once and nothing is downloaded.
+func TestSetupAndTeardownSeeTheDeclaredEnvironmentAndNoneOfTheScansCredentials(t *testing.T) {
+	bin, dir, home := t.TempDir(), t.TempDir(), t.TempDir()
+	for _, name := range []string{"sh", "env"} {
+		tool, err := exec.LookPath(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(tool, filepath.Join(bin, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", home)
+	t.Setenv("https_proxy", "http://proxy.invalid")
+	t.Setenv("http_proxy", "http://ambient:leaked-if-this-test-fails@proxy.invalid")
+	t.Setenv("HTTP_PROXY", "http://ambient:leaked-if-this-test-fails@proxy.invalid")
+	t.Setenv("HTTPS_PROXY", "http://ambient:leaked-if-this-test-fails@proxy.invalid")
+	t.Setenv("NO_PROXY", "user@host.invalid")
+	t.Setenv("SEMGREP_APP_TOKEN", "leaked-if-this-test-fails")
+	t.Setenv("GITHUB_TOKEN", "leaked-if-this-test-fails")
+
+	c := component.Component{
+		Name: "cli", Dir: ".", Runner: runner.GoTest, Env: map[string]string{"SQLX_OFFLINE": "true", "HTTP_PROXY": "http://declared@proxy.invalid"},
+		SetupBeforeScan: true, Setup: []string{"true", "env > setup.env"}, Teardown: []string{"env > teardown.env"},
+	}
+	var stderr bytes.Buffer
+	environment := scanEnvironment{&stderr}
+	if _, err := scanstages.RunChecks(context.Background(), scanstages.RunChecksIn{
+		Plan: []scanstages.Planned{{Component: c, Lang: runner.Go, Disposition: scanstages.Scan, Dir: dir,
+			Env: executil.Env{Check: environment.Compose(nil, c)}}},
+		Environment: environment, Diagnostics: io.Discard,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, name := range []string{"setup.env", "teardown.env"} {
+		data, err := os.ReadFile(filepath.Join(dir, name)) // #nosec G304 -- a file this test's own setup wrote
+		if err != nil {
+			t.Fatalf("%s: %v, want env found on PATH and its output", name, err)
+		}
+		got := strings.Split(string(data), "\n")
+		for _, want := range []string{"SQLX_OFFLINE=true", "HOME=" + home, "PATH=" + bin, "https_proxy=http://proxy.invalid",
+			"NO_PROXY=user@host.invalid", "HTTP_PROXY=http://declared@proxy.invalid"} {
+			if !slices.Contains(got, want) {
+				t.Errorf("%s = %q, want %s in it", name, got, want)
+			}
+		}
+		if strings.Contains(string(data), "leaked-if-this-test-fails") {
+			t.Errorf("%s = %q, want no credential of the scan's", name, got)
+		}
+	}
+	// Once for the component, by name, and only what was dropped.
+	warning := stderr.String()
+	if strings.Count(warning, "\n") != 1 || !strings.Contains(warning, "without HTTPS_PROXY, http_proxy, whose") {
+		t.Errorf("stderr = %q, want one line naming HTTPS_PROXY and http_proxy", warning)
+	}
+	if strings.Contains(warning, "leaked-if-this-test-fails") {
+		t.Errorf("stderr = %q, want no value in it", warning)
+	}
+
+	// One dropped is named, and none is silence.
+	stderr.Reset()
+	t.Setenv("HTTPS_PROXY", "http://proxy.invalid")
+	environment.Isolated([]string{"HTTP_PROXY=declared"})
+	if !strings.Contains(stderr.String(), "without http_proxy, whose") {
+		t.Errorf("stderr = %q, want http_proxy named alone", stderr.String())
+	}
+	stderr.Reset()
+	t.Setenv("http_proxy", "http://proxy.invalid")
+	if environment.Isolated([]string{"HTTP_PROXY=declared"}); stderr.Len() != 0 {
+		t.Errorf("stderr = %q, want nothing where every proxy passes", stderr.String())
+	}
+}
+
 // warnDeclaredEnv is only useful if the scan calls it with the stream it
 // reserves for warnings and with the environment it actually composed — a unit
 // test over the function proves neither. The PATH is stripped and the
@@ -1383,7 +1459,7 @@ func TestEachComponentIsRecordedWhereItIsDeclared(t *testing.T) {
 	}
 
 	rep := ui.NewReport("scan")
-	if err := recordComponents(rep, t.TempDir(), scanRan(t, plan, checks, licences)); err != nil {
+	if err := recordComponents(rep, t.TempDir(), scanRan(t, plan, checks, licences), false); err != nil {
 		t.Fatalf("recordComponents: %v", err)
 	}
 
@@ -1433,7 +1509,7 @@ func TestEachComponentIsRecordedWhereItIsDeclared(t *testing.T) {
 func TestADispositionTheReportHasNoRowsForIsRefused(t *testing.T) {
 	plan := []scanstages.Planned{{Component: component.Component{Name: "odd"}, Lang: runner.Go, Disposition: "sideways"}}
 	rep := ui.NewReport("scan")
-	err := recordComponents(rep, t.TempDir(), scanRan(t, plan, make([]scanstages.Checked, 1), make([]scanstages.LicenceVerdict, 1)))
+	err := recordComponents(rep, t.TempDir(), scanRan(t, plan, make([]scanstages.Checked, 1), make([]scanstages.LicenceVerdict, 1)), false)
 	if err == nil {
 		t.Fatal("a disposition with no rows was recorded as nothing")
 	}
@@ -1453,7 +1529,7 @@ func TestAComponentsReportNeedsEveryStageItReads(t *testing.T) {
 		t.Run(stage, func(t *testing.T) {
 			plan := []scanstages.Planned{{Component: component.Component{Name: "legacy"}, Disposition: scanstages.Unscanned}}
 			rep := ui.NewReport("scan")
-			err := recordComponents(rep, t.TempDir(), scanRan(t, plan, make([]scanstages.Checked, 1), make([]scanstages.LicenceVerdict, 1), stage))
+			err := recordComponents(rep, t.TempDir(), scanRan(t, plan, make([]scanstages.Checked, 1), make([]scanstages.LicenceVerdict, 1), stage), false)
 			if !errors.Is(err, flow.ErrUnavailable) {
 				t.Fatalf("err = %v, want the unavailable %s output named", err, stage)
 			}

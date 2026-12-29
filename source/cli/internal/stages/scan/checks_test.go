@@ -4,11 +4,16 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"lydite/lydite/internal/component"
 	"lydite/lydite/internal/contract"
@@ -296,9 +301,50 @@ func TestRunChecksRefusesALanguageItHasNoChecksFor(t *testing.T) {
 		t.Errorf("diagnostics = %q, want nothing: the refusal comes before any component's checks", diagnostics.String())
 	}
 	for _, lang := range []runner.Lang{runner.Go, runner.Rust, runner.TypeScript, runner.Shell} {
+		if _, err := advisoriesFor(lang); err != nil {
+			t.Errorf("advisoriesFor(%s): %v, want every language with a scanner handled", lang, err)
+		}
 		if _, err := checksFor(lang); err != nil {
 			t.Errorf("checksFor(%s): %v, want every language with a scanner handled", lang, err)
 		}
+	}
+}
+
+// Under DependenciesOnly each language runs its advisory check and nothing
+// else, and one that cannot be installed is that component's crashed result:
+// the cancelled context and the empty home leave no tool to run and no way to
+// fetch one.
+func TestDependenciesOnlyRunsEachLanguagesAdvisoryCheckAlone(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CACHE_HOME", home)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	want := map[runner.Lang][]string{
+		runner.Go:         {"govulncheck(c)"},
+		runner.Rust:       {"cargo-audit(c)"},
+		runner.TypeScript: nil,
+		runner.Shell:      nil,
+	}
+	for lang, rows := range want {
+		plan := []Planned{{Component: component.Component{Name: "c"}, Lang: lang, Disposition: Scan, Dir: t.TempDir()}}
+		out, err := RunChecks(ctx, RunChecksIn{Plan: plan, Environment: testEnvironment{}, DependenciesOnly: true, Diagnostics: io.Discard})
+		if err != nil {
+			t.Fatalf("%s: %v", lang, err)
+		}
+		var got []string
+		for _, r := range out.Checks[0].Results {
+			got = append(got, r.Name)
+			if r.Ok() || !r.Crashed || r.Detail == "" {
+				t.Errorf("%s = %+v, want a crash saying why nothing was installed", r.Name, r)
+			}
+		}
+		if !slices.Equal(got, rows) {
+			t.Errorf("%s ran %q, want %q", lang, got, rows)
+		}
+	}
+	if _, err := advisoriesFor(runner.Python); err == nil {
+		t.Error("a language with no checks was handed an advisory check")
 	}
 }
 
@@ -412,4 +458,236 @@ func TestRunChecksWarnsBeforeEachComponentsChecksAndAnswersAtItsIndex(t *testing
 func firstLine(s string) string {
 	line, _, _ := strings.Cut(s, "\n")
 	return line
+}
+
+// A setup is the change's own code, so a component that runs none is answered
+// before the first one starts, wherever the plan declares it: here the setup
+// breaks the other component's source. Each answer stays at its own index.
+// This runs the real gosec and govulncheck, as the test above does.
+func TestAComponentWithoutASetupIsAnsweredBeforeAnySetupRuns(t *testing.T) {
+	root := t.TempDir()
+	prepared := component.Component{
+		Name: "prepared", Dir: "prepared", Runner: runner.GoTest, SetupBeforeScan: true,
+		Setup: []string{"echo broken > ../plain/main.go"},
+	}
+	plain := component.Component{Name: "plain", Dir: "plain", Runner: runner.GoTest}
+	var plan []Planned
+	for _, c := range []component.Component{prepared, plain} {
+		plan = append(plan, Planned{Component: c, Lang: runner.Go, Disposition: Scan, Dir: goModule(t, root, c.Dir),
+			Env: executil.Env{Check: testEnvironment{}.Compose(nil, c)}, ToolchainKey: (*toolchain.Env)(nil).Key()})
+	}
+
+	out, err := RunChecks(context.Background(), RunChecksIn{Plan: plan, Environment: testEnvironment{}, Diagnostics: io.Discard})
+	if err != nil {
+		t.Fatalf("RunChecks: %v", err)
+	}
+	for i, p := range plan {
+		var got []string
+		for _, r := range out.Checks[i].Results {
+			got = append(got, fmt.Sprint(r.Name, " ", r.Ok()))
+		}
+		name := p.Component.Name
+		if want := []string{"gosec(" + name + ") true", "govulncheck(" + name + ") true"}; !slices.Equal(got, want) {
+			t.Errorf("entry %d (%s) = %q, want %q", i, name, got, want)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "plain", "main.go")); err != nil || string(data) != "broken\n" {
+		t.Errorf("plain/main.go = %q, %v, want what the setup wrote", data, err)
+	}
+}
+
+// A dependencies-only scan runs no setup, so nothing is held back for one and
+// the plan's order is the stream's.
+func TestDependenciesOnlyReachesComponentsInPlanOrderWhateverTheirSetup(t *testing.T) {
+	var plan []Planned
+	for _, c := range []component.Component{
+		{Name: "prepared", SetupBeforeScan: true, Setup: []string{"true"}, Env: map[string]string{"A": "1"}},
+		{Name: "plain", Env: map[string]string{"A": "1"}},
+	} {
+		plan = append(plan, Planned{Component: c, Lang: runner.TypeScript, Disposition: Scan})
+	}
+	var stream bytes.Buffer
+	if _, err := RunChecks(context.Background(), RunChecksIn{Plan: plan, Environment: testEnvironment{}, DependenciesOnly: true, Diagnostics: &stream}); err != nil {
+		t.Fatalf("RunChecks: %v", err)
+	}
+	first, second, _ := strings.Cut(stream.String(), "\n")
+	if !strings.HasPrefix(first, "warning: prepared's checks") || !strings.HasPrefix(second, "warning: plain's checks") {
+		t.Errorf("stream = %q, want prepared and then plain", stream.String())
+	}
+}
+
+// scanWithSetup checks one component with a check that records whether setup's
+// output was there when it ran, and answers one passing result. stream is what
+// reached the diagnostics writer.
+func scanWithSetup(t *testing.T, c component.Component, dir string, dependenciesOnly bool) (got Checked, sawSetup bool, stream string) {
+	t.Helper()
+	var buf bytes.Buffer
+	check := func(_ context.Context, dir string, _ executil.Env, _ string) []executil.Result {
+		_, err := os.Stat(filepath.Join(dir, "setup.out"))
+		sawSetup = err == nil
+		return []executil.Result{{Name: "check"}}
+	}
+	got = checkComponent(context.Background(), RunChecksIn{DependenciesOnly: dependenciesOnly, Environment: testEnvironment{}, Diagnostics: &buf},
+		Planned{Component: c, Dir: dir, Env: executil.Env{Check: testEnvironment{}.Compose(nil, c)}}, check)
+	return got, sawSetup, buf.String()
+}
+
+// Setup runs only for a component asking for it, and never in the scan whose
+// answer exempts a change: that one runs no command the change controls.
+func TestSetupRunsBeforeTheChecksOnlyWhereAskedForAndNeverForTheEvidenceScan(t *testing.T) {
+	for _, tc := range []struct{ asked, dependenciesOnly, want bool }{
+		{false, false, false}, {true, false, true}, {true, true, false},
+	} {
+		dir := t.TempDir()
+		got, sawSetup, stream := scanWithSetup(t, component.Component{
+			Name: "web", Dir: "web", Env: map[string]string{"LYDITE_MARK": "declared"}, SetupBeforeScan: tc.asked,
+			Setup: []string{`printf %s "$LYDITE_MARK" > setup.out`}, Teardown: []string{"mv setup.out teardown.out"},
+		}, dir, tc.dependenciesOnly)
+		if len(got.Results) != 1 || got.Results[0].Name != "check(web)" {
+			t.Errorf("%+v: results = %+v, want the check alone and no row for commands that succeeded", tc, got.Results)
+		}
+		if sawSetup != tc.want {
+			t.Errorf("%+v: the check found setup's output: %v", tc, sawSetup)
+		}
+		// Moved there by teardown, and holding what the declared environment
+		// gave setup.
+		data, err := os.ReadFile(filepath.Join(dir, "teardown.out"))
+		if ran := err == nil; ran != tc.want || (tc.want && string(data) != "declared") {
+			t.Errorf("%+v: teardown.out = %q, %v", tc, data, err)
+		}
+		if named := strings.Contains(stream, "web: running setup for its checks"); named != tc.want {
+			t.Errorf("%+v: stream = %q", tc, stream)
+		}
+	}
+}
+
+func TestAFailedSetupFailsTheScanSaysWhyAndLeavesTheChecksRunning(t *testing.T) {
+	dir := t.TempDir()
+	got, _, stream := scanWithSetup(t, component.Component{
+		Name: "web", Dir: "web", SetupBeforeScan: true,
+		Setup: []string{"echo no such package; exit 3", "touch second"}, Teardown: []string{"touch torndown"},
+	}, dir, false)
+	if len(got.Results) != 2 || got.Results[0].Ok() || got.Results[0].Name != "setup(web)" || got.Results[1].Name != "check(web)" {
+		t.Fatalf("results = %+v, want a failing setup(web) and then the check", got.Results)
+	}
+	if detail := got.Results[0].Detail; !strings.Contains(detail, "exit 3 failed in web: exit status 3\n") || !strings.Contains(detail, "\nno such package") {
+		t.Errorf("detail = %q, want the command, its component and what it printed", detail)
+	}
+	if !strings.Contains(stream, "\nno such package\n") {
+		t.Errorf("diagnostics = %q, want what the command printed", stream)
+	}
+	// The check keeps the row it answered, and its answer is not whole, having
+	// read a tree that was not prepared. Setup is no gate, so it names no bucket.
+	if !got.Results[1].Ok() || got.Results[1].Detail != "" {
+		t.Errorf("check = %+v, want the passing result it answered", got.Results[1])
+	}
+	if want := []contract.Crash{{Gate: "check", Component: "web"}}; !slices.Equal(got.Crashes, want) {
+		t.Errorf("crashes = %+v, want %+v", got.Crashes, want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "second")); err == nil {
+		t.Error("a command ran after the one that failed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "torndown")); err != nil {
+		t.Error("teardown did not run after a failed setup")
+	}
+}
+
+// A process setup leaves running is there until teardown stops it, and the
+// stream says its output has to be redirected. This waits out executil's wait
+// delay.
+func TestASetupThatLeavesAProcessHoldingItsOutputIsNamedAndTheProcessLives(t *testing.T) {
+	got, _, stream := scanWithSetup(t, component.Component{
+		Name: "web", Dir: "web", SetupBeforeScan: true,
+		Setup: []string{"sleep 30 & echo $! > pid"}, Teardown: []string{`kill "$(cat pid)"`},
+	}, t.TempDir(), false)
+	if len(got.Results) != 1 || got.Results[0].Name != "check(web)" || len(got.Crashes) != 0 {
+		t.Errorf("results = %+v, crashes = %+v, want the check alone: setup succeeded and teardown found the process to stop", got.Results, got.Crashes)
+	}
+	if n := strings.Count(stream, "web: a setup command left a process holding its output"); n != 1 {
+		t.Errorf("stream = %q, names the held output %d times, want once", stream, n)
+	}
+}
+
+// Teardown runs after the checks have answered, so its failure takes nothing
+// from what they said.
+func TestAFailedTeardownFailsTheScanAndLeavesTheChecksWhole(t *testing.T) {
+	got, _, _ := scanWithSetup(t, component.Component{
+		Name: "web", Dir: "web", SetupBeforeScan: true, Setup: []string{"true"}, Teardown: []string{"exit 3"},
+	}, t.TempDir(), false)
+	if len(got.Results) != 2 || got.Results[0].Ok() || got.Results[0].Name != "teardown(web)" {
+		t.Fatalf("results = %+v, want a failing teardown(web) and then the check", got.Results)
+	}
+	if len(got.Crashes) != 0 {
+		t.Errorf("crashes = %+v, want none", got.Crashes)
+	}
+}
+
+// A cancelled context starts no setup, so a component reached after it has
+// nothing to tear down, while one whose setup ran is torn down all the same.
+func TestTeardownRunsOnlyForAComponentSetUpBeforeTheScanWasCancelled(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		dir := t.TempDir()
+		c := component.Component{
+			Name: "web", Dir: "web", SetupBeforeScan: true,
+			Setup: []string{"touch setup.out"}, Teardown: []string{"touch torndown"},
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		if before {
+			cancel()
+		}
+		check := func(context.Context, string, executil.Env, string) []executil.Result {
+			cancel()
+			return nil
+		}
+		checkComponent(ctx, RunChecksIn{Environment: testEnvironment{}, Diagnostics: io.Discard},
+			Planned{Component: c, Dir: dir, Env: executil.Env{Check: testEnvironment{}.Compose(nil, c)}}, check)
+		if _, err := os.Stat(filepath.Join(dir, "torndown")); (err == nil) == before {
+			t.Errorf("cancelled before the component: %v, teardown's marker: %v", before, err)
+		}
+	}
+}
+
+// Teardown undoes what setup made, so nothing of a cancelled setup still runs
+// beside it: a process left writing would remake what teardown removed.
+func TestTeardownAfterACancelledSetupStartsOnceWhatSetupStartedIsGone(t *testing.T) {
+	if tty, err := os.Open("/dev/tty"); err == nil {
+		_ = tty.Close()
+		t.Skip("with a terminal, the interrupt typed there is what stops them")
+	}
+	if _, err := exec.LookPath("ps"); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	c := component.Component{
+		Name: "web", Dir: "web", SetupBeforeScan: true,
+		Setup:    []string{"sleep 30 & echo $! > pid.new; mv pid.new pid; wait"},
+		Teardown: []string{`ps -o stat= -p "$(cat pid)" > stat; kill "$(cat pid)" 2>/dev/null; true`},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		defer cancel()
+		for range 1000 {
+			if _, err := os.Stat(filepath.Join(dir, "pid")); err == nil {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}()
+	check := func(context.Context, string, executil.Env, string) []executil.Result { return nil }
+	checkComponent(ctx, RunChecksIn{Environment: testEnvironment{}, Diagnostics: io.Discard},
+		Planned{Component: c, Dir: dir, Env: executil.Env{Check: testEnvironment{}.Compose(nil, c)}}, check)
+
+	// ps says nothing about a process that is gone, and nothing where it was
+	// given none to look for.
+	pid, err := os.ReadFile(filepath.Join(dir, "pid"))
+	if _, bad := strconv.Atoi(strings.TrimSpace(string(pid))); err != nil || bad != nil {
+		t.Fatalf("pid = %q, %v, want the process setup started", pid, err)
+	}
+	// A killed process nothing has reaped yet is listed as a zombie.
+	stat, err := os.ReadFile(filepath.Join(dir, "stat"))
+	if state := strings.TrimSpace(string(stat)); err != nil || (state != "" && !strings.HasPrefix(state, "Z")) {
+		t.Errorf("setup's process was in state %q as teardown ran, %v, want it gone", state, err)
+	}
 }

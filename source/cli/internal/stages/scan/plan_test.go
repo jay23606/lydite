@@ -10,6 +10,7 @@ import (
 
 	"lydite/lydite/internal/component"
 	"lydite/lydite/internal/config"
+	"lydite/lydite/internal/executil"
 	"lydite/lydite/internal/runner"
 	"lydite/lydite/internal/toolchain"
 )
@@ -30,6 +31,10 @@ func (testEnvironment) Compose(tc *toolchain.Env, c component.Component) []strin
 		return toolchain.Compose(dirs, declared, vars)
 	}
 	return toolchain.Compose(dirs, declared, vars, tc.Vars)
+}
+
+func (testEnvironment) Isolated(check []string) []string {
+	return executil.IsolatedEnv(check, nil)
 }
 
 func (testEnvironment) Declared(c component.Component) (dirs, vars []string) {
@@ -287,5 +292,37 @@ func TestAScanEntryWithNoResolvedToolchainIsKeyedAmbient(t *testing.T) {
 	}
 	if got.Env.Install != nil {
 		t.Errorf("install env = %q, want nothing added to the ambient environment", got.Env.Install)
+	}
+}
+
+// A setup run before the scan decides whether the code compiles at all, so a
+// component asking for one is not covered by another's checks without it.
+func TestAComponentWithItsOwnSetupBeforeTheScanIsNotADuplicate(t *testing.T) {
+	setup := []string{"make gen"}
+	got := plan(t, "/repo", config.Default(), nil,
+		component.Component{Name: "plain", Dir: "cli", Runner: runner.GoTest, Setup: setup},
+		component.Component{Name: "prepared", Dir: "cli", Runner: runner.GoTest, Setup: setup, SetupBeforeScan: true},
+		component.Component{Name: "again", Dir: "cli", Runner: runner.GoTest, Setup: setup, SetupBeforeScan: true},
+	)
+	if want := []string{"plain:scan", "prepared:scan", "again:duplicate"}; !slices.Equal(dispositions(got), want) {
+		t.Fatalf("plan = %v, want %v", dispositions(got), want)
+	}
+}
+
+// No setup runs under DependenciesOnly, so two components over one directory
+// differing only in it would have every advisory reported twice.
+func TestASetupDoesNotTellComponentsApartUnderDependenciesOnly(t *testing.T) {
+	out, err := PlanComponents(context.Background(), PlanComponentsIn{
+		Dir: "/repo", Config: config.Default(), Environment: testEnvironment{}, DependenciesOnly: true,
+		File: component.File{Components: []component.Component{
+			{Name: "plain", Dir: "cli", Runner: runner.GoTest},
+			{Name: "prepared", Dir: "cli", Runner: runner.GoTest, Setup: []string{"make gen"}, SetupBeforeScan: true},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("PlanComponents: %v", err)
+	}
+	if want := []string{"plain:scan", "prepared:duplicate"}; !slices.Equal(dispositions(out.Plan), want) {
+		t.Fatalf("plan = %v, want %v", dispositions(out.Plan), want)
 	}
 }

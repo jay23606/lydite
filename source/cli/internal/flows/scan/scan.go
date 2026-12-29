@@ -1,8 +1,8 @@
 // Package scanflow declares the flow that answers `lydite scan`: reading the
 // configuration and the component declaration, resolving the diff base a
 // finding is anchored against, provisioning each scanned component's
-// toolchain, planning and running its language checks and licence gate, and
-// running the two root-scoped scanners.
+// toolchain, planning its checks, running the two root-scoped scanners, and
+// running each component's language checks and licence gate.
 //
 // It is a declaration and nothing else. Every stage lives in its own package
 // and every value the flow starts from is an input its caller supplies, so
@@ -47,6 +47,9 @@ const (
 	// variable: gosec's G101 matches the identifier, so a constant whose name
 	// says token is reported as a hardcoded credential whatever it holds.
 	InputSemgrepCI = "SemgrepAppToken"
+	// InputDependenciesOnly runs the advisory checks and the licence gate and
+	// nothing else.
+	InputDependenciesOnly = "DependenciesOnly"
 )
 
 // The names of the flow's stages, in the order they run.
@@ -58,10 +61,10 @@ const (
 	StageProvisionToolchains = "provision-toolchains"
 	StageWarnUnscanned       = "warn-unscanned"
 	StagePlanComponents      = "plan-components"
-	StageRunChecks           = "run-checks"
-	StageGateLicences        = "gate-licences"
 	StageSemgrep             = "semgrep"
 	StageSecrets             = "secrets"
+	StageRunChecks           = "run-checks"
+	StageGateLicences        = "gate-licences"
 )
 
 // Params is what one run scans with.
@@ -77,18 +80,23 @@ type Params struct {
 	// SemgrepAppToken reports whether SEMGREP_APP_TOKEN is set. Read by the
 	// caller: no stage reads the process environment.
 	SemgrepAppToken bool
+	// DependenciesOnly runs the advisory checks and the licence gate and
+	// nothing else: no check of a component's own code, and neither
+	// root-scoped scanner.
+	DependenciesOnly bool
 }
 
 // Inputs are p as the flow is run with them.
 func (p Params) Inputs() flow.Inputs {
 	return flow.Inputs{
-		InputDir:         p.Dir,
-		InputDiffBase:    p.DiffBase,
-		InputBaseBranch:  p.BaseBranch,
-		InputToolchains:  p.Toolchains,
-		InputEnvironment: p.Environment,
-		InputDiagnostics: p.Diagnostics,
-		InputSemgrepCI:   p.SemgrepAppToken,
+		InputDir:              p.Dir,
+		InputDiffBase:         p.DiffBase,
+		InputBaseBranch:       p.BaseBranch,
+		InputToolchains:       p.Toolchains,
+		InputEnvironment:      p.Environment,
+		InputDiagnostics:      p.Diagnostics,
+		InputSemgrepCI:        p.SemgrepAppToken,
+		InputDependenciesOnly: p.DependenciesOnly,
 	}
 }
 
@@ -104,6 +112,11 @@ func (p Params) Inputs() flow.Inputs {
 // toolchains provision resolved, so it runs after that; run-checks and
 // gate-licences both need the plan, so they run after it, in the order the
 // render walk reads them.
+//
+// semgrep and secrets run before run-checks, which runs the setup a component
+// opts into the scan. That is the change's own code: ahead of these two it
+// could rewrite the tree they read, or the scanner they start from PATH or
+// lydite's tool cache.
 //
 // semgrep and secrets each condition on load-config's own SemgrepEnabled and
 // SecretsEnabled, with no preceding guard needed: load-config is declared
@@ -149,19 +162,10 @@ func New() (*flow.Flow, error) {
 		With("Config", cfg).
 		With("Envs", flow.FromStage(StageProvisionToolchains, "Envs")).
 		With("Environment", flow.FromInput(InputEnvironment)).
-		Stage(StageRunChecks, scanstages.RunChecks).
-		With("Plan", plan).
-		With("Changed", changed).
-		With("Environment", flow.FromInput(InputEnvironment)).
-		With("Diagnostics", flow.FromInput(InputDiagnostics)).
-		Stage(StageGateLicences, scanstages.GateLicences).
-		With("Dir", flow.FromInput(InputDir)).
-		With("BaseSHA", baseSHA).
-		With("Plan", plan).
-		With("Config", cfg).
-		With("Changed", changed).
+		With("DependenciesOnly", flow.FromInput(InputDependenciesOnly)).
 		Stage(StageSemgrep, scanstages.Semgrep).
 		When(flow.FromStage(StageLoadConfig, "SemgrepEnabled")).
+		Unless(flow.FromInput(InputDependenciesOnly)).
 		With("Dir", flow.FromInput(InputDir)).
 		With("BaseSHA", baseSHA).
 		With("SemgrepAppToken", flow.FromInput(InputSemgrepCI)).
@@ -170,7 +174,20 @@ func New() (*flow.Flow, error) {
 		With("Diagnostics", flow.FromInput(InputDiagnostics)).
 		Stage(StageSecrets, scanstages.Secrets).
 		When(flow.FromStage(StageLoadConfig, "SecretsEnabled")).
+		Unless(flow.FromInput(InputDependenciesOnly)).
 		With("Dir", flow.FromInput(InputDir)).
+		With("Changed", changed).
+		Stage(StageRunChecks, scanstages.RunChecks).
+		With("Plan", plan).
+		With("Changed", changed).
+		With("Environment", flow.FromInput(InputEnvironment)).
+		With("DependenciesOnly", flow.FromInput(InputDependenciesOnly)).
+		With("Diagnostics", flow.FromInput(InputDiagnostics)).
+		Stage(StageGateLicences, scanstages.GateLicences).
+		With("Dir", flow.FromInput(InputDir)).
+		With("BaseSHA", baseSHA).
+		With("Plan", plan).
+		With("Config", cfg).
 		With("Changed", changed).
 		Build()
 }
