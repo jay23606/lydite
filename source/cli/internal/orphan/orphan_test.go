@@ -318,6 +318,10 @@ func TestAGitFailureIsReportedWithItsMessage(t *testing.T) {
 // changing who owns the files.
 func TestADubiousOwnershipIsReportedWithGitsMessage(t *testing.T) {
 	root := repo(t, map[string]string{"a.go": "package a\n"})
+	// A system or global config that trusts the directory (safe.directory)
+	// lifts the refusal, so the test ignores both and sees git's own check.
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	t.Setenv("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
 	_, err := orphan.Find(context.Background(), root, component.File{})
 	if err == nil {
