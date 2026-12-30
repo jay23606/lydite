@@ -22,7 +22,7 @@ against a lazily-computed baseline — no manual setup, no "works on my machine.
 |---|---|
 | Rust | `cargo fmt --check`, `cargo clippy` (pedantic/restriction groups come from the target repo's own `Cargo.toml`), `cargo-audit` (CVEs), `cargo-deny` (licenses + bans) |
 | TypeScript | [Biome](https://biomejs.dev)'s `security` and `correctness` rules, using a toolchain `lydite` bundles and pins itself — independent of whatever (if anything) the target package declares in its own `devDependencies`. Biome parses TypeScript with its own parser, so no compiler version can constrain it |
-| Go | `gosec`, `govulncheck` |
+| Go | [golangci-lint](https://golangci-lint.run) (under the nearest golangci config from the component up to the scan root, else its `standard` set), `gosec`, `govulncheck` |
 | All of the above | [Semgrep](https://semgrep.dev) |
 
 Every tool is pinned to an exact version and installed into a `lydite`-managed cache directory the
@@ -40,7 +40,7 @@ This installs to `~/.local/bin` by default (override with `LYDITE_INSTALL_DIR`);
 version with `LYDITE_VERSION=1.2.3 curl ... | sh`. Update in place any time with `lydite update`.
 
 > **Don't** `go install lydite/lydite/cmd/lydite@latest` — the module path is deliberately not a
-> resolvable `github.com/...` import path (see [AGENTS.md](AGENTS.md)), so `go install` won't find
+> resolvable `github.com/...` import path, so `go install` won't find
 > it. Use the installer above.
 
 ## Usage
@@ -76,7 +76,7 @@ repository — all summed from one measurement per component, so they cannot dis
 component needs `@vitest/coverage-v8` (or `-istanbul`) in its own dependencies; lydite will not add
 a dependency to the repository it is about to gate.
 
-See [`.agents/references/coverage.md`](.agents/references/coverage.md) for how the baseline is
+See [`.agentic-toolkit/definitions/references/coverage.md`](.agentic-toolkit/definitions/references/coverage.md) for how the baseline is
 computed, cached and carried forward.
 
 ## Components
@@ -121,6 +121,10 @@ without it, such as a Tauri app that needs system libraries, sets `setup_before_
 scan runs the same commands first. That holds on your own machine too, so a setup that installs
 packages installs them there.
 
+Suites, build scripts and setups are the change's own code and can read every credential the job that
+runs them holds, the `contents: write` token and the Semgrep token of the [job below](#github-actions)
+included. Give that job no credential it can do without.
+
 Components run concurrently. `--concurrency` bounds how many at once (4 by default, or `max` for
 one slot per selected component), and two components that publish the same host port — or that are
 rooted at the same directory — run one after the other, because those conflicts are physical.
@@ -163,7 +167,7 @@ so a big component and a small one contribute in proportion to their size. That 
 headline, and it is deliberately blind to a small component with no tests at all — `coverage.floor`
 is the opt-in gate for that second question.
 
-See [`.agents/references/configuration.md`](.agents/references/configuration.md) for the full
+See [`.agentic-toolkit/definitions/references/configuration.md`](.agentic-toolkit/definitions/references/configuration.md) for the full
 schema and merge semantics.
 
 Note there are no toolchain *versions* in there. lydite makes sure the Go, Rust and Node runtimes
@@ -171,7 +175,7 @@ its checks need are present at the version each ecosystem requires, and it reads
 the files your repo already has — the `go`/`toolchain` directives in every `go.mod` it discovers,
 `rust-toolchain.toml`, `engines.node` or `.nvmrc`. A toolchain already on PATH that satisfies the
 declared version is used as-is, so on a normal CI runner this costs nothing. See
-[`.agents/references/toolchains.md`](.agents/references/toolchains.md) for what gets provisioned
+[`.agentic-toolkit/definitions/references/toolchains.md`](.agentic-toolkit/definitions/references/toolchains.md) for what gets provisioned
 and how.
 
 ## GitHub Actions
@@ -209,7 +213,7 @@ in this repository.
 
 ## Contributing
 
-See [AGENTS.md](AGENTS.md) for the development commands, package layout, and conventions.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for pull request titles, build and test commands, and the design documents.
 
 ## License
 
