@@ -362,6 +362,24 @@ func TestMergeSaysWhyTheShardsComposedNothing(t *testing.T) {
 			}
 		}
 	})
+	t.Run("no measurements", func(t *testing.T) {
+		root := mergeRepo(t)
+		write(t, root, ".lydite/config.yml", "coverage:\n  floor: 50\n")
+		shard := func(name string) string {
+			return shardDir(t, []ui.Row{
+				{Status: contract.StatusPass, Label: "test(" + name + ")", Value: "passed"},
+				ungatedFlaky(name),
+				{Status: contract.StatusPass, Label: "coverage(" + name + ")", Value: "measured"},
+			}, nil)
+		}
+		out, _ := runMergeCmd(t, root, shard("a"), shard("b"))
+		for _, label := range []string{repoLabel("coverage"), "floor"} {
+			got := jsonRowByLabel(t, out, label)
+			if !strings.Contains(got.Value, "wrote no "+measurementsName) {
+				t.Errorf("%s = %q, want it to say the shards wrote no measurements", label, got.Value)
+			}
+		}
+	})
 }
 
 // A carried entry describes the base tree, and the component it belongs to ran
